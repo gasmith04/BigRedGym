@@ -13,6 +13,7 @@ import torch
 import mujoco
 
 from gym import GYM_ROOT_DIR
+from gym.envs.base.domain_randomization import payload_mass_range
 from gym.envs.base.robot_layout import RobotLayout
 from gym.envs.base.sim_backend import SimBackend
 from gym.envs.base.urdf_limits import parse_urdf_limits
@@ -62,10 +63,11 @@ class MuJocoBackendBase(SimBackend):
         # per-world native views.
         self._contact_friction_t: torch.Tensor = None
         self._nominal_contact_friction: float = 1.0
+        self._randomize_link_inertials: bool = False
         self._link_mass_t: torch.Tensor = None
+        self._link_com_t: torch.Tensor = None
         self._link_inertia_t: torch.Tensor = None
-        self._nominal_link_mass: torch.Tensor = None
-        self._nominal_link_inertia: torch.Tensor = None
+        self._link_inertia_quat_t: torch.Tensor = None
 
     # ── SimBackend.device ─────────────────────────────────────────────────────
 
@@ -109,8 +111,39 @@ class MuJocoBackendBase(SimBackend):
         return self._link_mass_t
 
     @property
+    def link_com(self) -> torch.Tensor:
+        return self._link_com_t
+
+    @property
     def link_inertia(self) -> torch.Tensor:
         return self._link_inertia_t
+
+    @property
+    def link_inertia_quat(self) -> torch.Tensor:
+        return self._link_inertia_quat_t
+
+    def _record_link_inertial_update(
+        self, env_ids, masses, coms, inertias, inertia_quats
+    ) -> tuple[torch.Tensor, ...] | None:
+        """Validate and record an update; return its values in native order.
+
+        Returns (ids, masses, ipos, inertias, iquat [w,x,y,z]) indexed by the
+        canonical bodies' native ids, or ``None`` when there is nothing to do.
+        """
+        ids, masses, coms, inertias, quats = self._prepare_link_inertial_update(
+            env_ids, masses, coms, inertias, inertia_quats
+        )
+        if ids.numel() == 0:
+            return None
+        if not self._randomize_link_inertials:
+            raise RuntimeError(
+                "link mass-property randomization was not enabled before setup"
+            )
+        self._link_mass_t[ids] = masses
+        self._link_com_t[ids] = coms
+        self._link_inertia_t[ids] = inertias
+        self._link_inertia_quat_t[ids] = quats
+        return ids, masses, coms, inertias, quats[..., XYZW_TO_WXYZ]
 
     # ── World building ─────────────────────────────────────────────────────────
 
@@ -136,6 +169,8 @@ class MuJocoBackendBase(SimBackend):
             freejoint.name = "root"
 
         if not discard_visual:
+            if payload_mass_range(cfg) is not None:
+                self._add_payload_visual(spec, cfg)
             # Menagerie-style viewer defaults
             spec.visual.global_.azimuth = 150
             spec.visual.global_.elevation = -20
@@ -238,6 +273,26 @@ class MuJocoBackendBase(SimBackend):
 
         return mjm
 
+    @staticmethod
+    def _add_payload_visual(spec: "mujoco.MjSpec", cfg) -> None:
+        """Draw the payload box on the root link for the viewer.
+
+        Domain randomization folds the payload's mass properties into the
+        root link, so this geom is massless and collision-free. It stays at
+        mount_pos while sampled COM offsets move only the physics.
+        """
+        payload_cfg = cfg.domain_randomization.payload
+        mount_pos = [float(v) for v in payload_cfg.mount_pos]
+        size = [float(v) for v in payload_cfg.size]
+        geom = spec.worldbody.first_body().add_geom()
+        geom.type = mujoco.mjtGeom.mjGEOM_BOX
+        geom.size = [0.5 * v for v in size]
+        geom.pos = mount_pos
+        geom.contype = 0
+        geom.conaffinity = 0
+        geom.mass = 0.0
+        geom.rgba = [0.85, 0.45, 0.1, 1.0]
+
     def _initialize_link_properties(
         self,
         mjm: mujoco.MjModel,
@@ -245,14 +300,18 @@ class MuJocoBackendBase(SimBackend):
         device: str,
     ) -> None:
         body_indices = self._canonical_to_native_body_np
-        self._nominal_link_mass = torch.tensor(
-            mjm.body_mass[body_indices].copy(), dtype=torch.float, device=device
-        ).unsqueeze(0)
-        self._nominal_link_inertia = torch.tensor(
-            mjm.body_inertia[body_indices].copy(), dtype=torch.float, device=device
-        ).unsqueeze(0)
-        self._link_mass_t = self._nominal_link_mass.repeat(num_envs, 1)
-        self._link_inertia_t = self._nominal_link_inertia.repeat(num_envs, 1, 1)
+
+        def nominal(values):
+            return torch.tensor(
+                values[body_indices].copy(), dtype=torch.float, device=device
+            ).unsqueeze(0)
+
+        self._link_mass_t = nominal(mjm.body_mass).repeat(num_envs, 1)
+        self._link_com_t = nominal(mjm.body_ipos).repeat(num_envs, 1, 1)
+        self._link_inertia_t = nominal(mjm.body_inertia).repeat(num_envs, 1, 1)
+        self._link_inertia_quat_t = nominal(mjm.body_iquat[:, WXYZ_TO_XYZW]).repeat(
+            num_envs, 1, 1
+        )
 
     @staticmethod
     def _set_model_contact_friction(model: mujoco.MjModel, coefficient: float) -> None:

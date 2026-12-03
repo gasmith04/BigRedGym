@@ -153,7 +153,7 @@ def test_play_payload_flag_keeps_removes_or_fixes_the_payload():
         apply_payload_override(cfg, args.payload)
         return cfg
 
-    assert payload_mass_range(configured("config")) == (0.0, 5.0)
+    assert payload_mass_range(configured("config")) == (0.0, 10.0)
     assert payload_mass_range(configured("off")) is None
     fixed = configured("3")
     assert payload_mass_range(fixed) == (3.0, 3.0)
